@@ -20,6 +20,8 @@ import json
 from groq import Groq
 from ..utils.validations import verify_llm_answer
 from ..agents.human_agent import send_to_human_agent
+import time
+from ..utils.performance_reporter import PerformanceReporter
 
 router = APIRouter()
 reranker = Reranker()
@@ -89,35 +91,101 @@ def verify_documents():
 
 
 @router.get("/query")
-def query_documents(user_query: str = Query(..., description="Your search query")):
+def query_documents(
+    user_query: str = Query(
+        ...,
+        description="Your search query"
+    )
+):
+
+    # ==================================================
+    # TOTAL TIMER
+    # ==================================================
+
+    total_start = time.perf_counter()
+
+    metrics = {}
+
+    llm_calls = 0
+
     embedding_model = get_embedding_model()
 
-    # Load persisted Chroma DB
-    vector_store = get_vector_store(embedding_model)
-    collection = vector_store._collection
+    # ==================================================
+    # EMBEDDING
+    # ==================================================
 
-    # Embed query
-    query_vector = embedding_model.embed_query(user_query)
+    start = time.perf_counter()
 
-    # semantic cache check
-    cache_hit, cached_answer = check_semantic_cache(query_vector)
+    query_vector = embedding_model.embed_query(
+        user_query
+    )
+
+    metrics["Embedding"] = (
+        time.perf_counter() - start
+    )
+
+    # ==================================================
+    # SEMANTIC CACHE
+    # ==================================================
+
+    start = time.perf_counter()
+
+    cache_hit, cached_answer = check_semantic_cache(
+        query_vector
+    )
+
+    metrics["Cache Check"] = (
+        time.perf_counter() - start
+    )
+
+    # ==================================================
+    # CACHE HIT
+    # ==================================================
+
     if cache_hit and cached_answer:
-        return {
+
+        total_time = (
+            time.perf_counter() - total_start
+        )
+
+        result = {
             "query": user_query,
             "retrieved_docs": 0,
-            "top_documents_before_rerank": [],
-            "top_documents_after_rerank": [],
-            "top_metadatas": [],
-            "llm_answer": cached_answer,
-            "final_answer": cached_answer,
-            "human_answer": None,
+            "reranked_docs": 0,
+            "llm_calls": 0,
+            "cache_hit": True,
+            "source": "semantic_cache",
             "verified_correct": True,
-            "source": "semantic_cache"
+            "human_answer": None,
+            "final_answer": cached_answer,
+            "metrics": metrics,
+            "total_time": total_time
         }
 
+        # Write report
+        PerformanceReporter.write(result)
 
-    # Build or reuse BM25 index for hybrid search
-    bm25_index, bm25_documents, bm25_metadatas = ensure_bm25_index(collection)
+        return result
+
+    # ==================================================
+    # VECTOR STORE
+    # ==================================================
+
+    vector_store = get_vector_store(
+        embedding_model
+    )
+
+    collection = vector_store._collection
+
+    # ==================================================
+    # HYBRID RETRIEVAL
+    # ==================================================
+
+    start = time.perf_counter()
+
+    bm25_index, bm25_documents, bm25_metadatas = (
+        ensure_bm25_index(collection)
+    )
 
     hybrid_results = hybrid_retrieve_with_scores(
         query=user_query,
@@ -126,55 +194,227 @@ def query_documents(user_query: str = Query(..., description="Your search query"
         bm25=bm25_index,
         documents=bm25_documents,
         metadatas=bm25_metadatas,
-        k=12,  # retrieve more for reranker
+        k=12,
         query_vector=query_vector,
     )
 
-    docs = [item["document"] for item in hybrid_results]
-    metas = [item.get("metadata", {}) for item in hybrid_results]
+    metrics["Hybrid Retrieval"] = (
+        time.perf_counter() - start
+    )
 
-    # Store the original top 3 before rerank
+    # ==================================================
+    # RETRIEVED DOCUMENTS
+    # ==================================================
+
+    docs = [
+        item["document"]
+        for item in hybrid_results
+    ]
+
+    metas = [
+        item.get("metadata", {})
+        for item in hybrid_results
+    ]
+
     top_before_rerank = docs[:3]
 
-    # Apply reranker for top 3 results
-    reranked_docs = reranker.rerank(user_query, docs, top_k=3)
+    # ==================================================
+    # RERANKING
+    # ==================================================
+
+    start = time.perf_counter()
+
+    reranked_docs = reranker.rerank(
+        user_query,
+        docs,
+        top_k=3
+    )
+
+    metrics["Reranking"] = (
+        time.perf_counter() - start
+    )
+
+    # ==================================================
+    # METADATA
+    # ==================================================
 
     metadata_map = {}
-    for doc, meta in zip(docs, metas):
-        metadata_map.setdefault(doc, meta)
 
-    top_metadatas = [metadata_map.get(doc, {}) for doc in reranked_docs[:3]]
+    for doc, meta in zip(
+        docs,
+        metas
+    ):
 
-    # Build context from reranked docs
-    context_text = "\n\n".join(reranked_docs)
+        metadata_map.setdefault(
+            doc,
+            meta
+        )
 
-    # LLM call
+    top_metadatas = [
+        metadata_map.get(
+            doc,
+            {}
+        )
+        for doc in reranked_docs[:3]
+    ]
+
+    # ==================================================
+    # CONTEXT
+    # ==================================================
+
+    context_text = "\n\n".join(
+        reranked_docs
+    )
+
+    # ==================================================
+    # LLM
+    # ==================================================
+
+    start = time.perf_counter()
+
     try:
-        llm_answer = generate_answer(user_query, context_text)
-    except Exception as e:
-        llm_answer = f"Error calling LLM: {str(e)}"
 
-    # Automatic verification
-    is_correct = verify_llm_answer(llm_answer, reranked_docs)
+        llm_calls += 1
+
+        llm_answer = generate_answer(
+            user_query,
+            context_text
+        )
+
+    except Exception as e:
+
+        llm_answer = (
+            f"Error calling LLM: {str(e)}"
+        )
+
+    metrics["LLM Generation"] = (
+        time.perf_counter() - start
+    )
+
+    # ==================================================
+    # VERIFICATION
+    # ==================================================
+
+    start = time.perf_counter()
+
+    is_correct = verify_llm_answer(
+        llm_answer,
+        reranked_docs
+    )
+
+    metrics["Verification"] = (
+        time.perf_counter() - start
+    )
+
+    # ==================================================
+    # HUMAN AGENT
+    # ==================================================
+
     human_answer = None
 
     if not is_correct:
-        # Block until human agent responds (no timeout). Adjust timeout in send_to_human_agent if needed.
-        human_answer = send_to_human_agent(user_query, llm_answer, timeout=None)
 
-    final_answer = human_answer or llm_answer
+        start = time.perf_counter()
 
-    # store query + answer for future cache hits
-    add_to_semantic_cache(query_vector, final_answer)
+        human_answer = send_to_human_agent(
+            user_query,
+            llm_answer,
+            timeout=None
+        )
 
-    return {
+        metrics["Human Agent"] = (
+            time.perf_counter() - start
+        )
+
+    # ==================================================
+    # FINAL ANSWER
+    # ==================================================
+
+    final_answer = (
+        human_answer
+        or llm_answer
+    )
+
+    # ==================================================
+    # CACHE WRITE
+    # ==================================================
+
+    start = time.perf_counter()
+
+    add_to_semantic_cache(
+        query_vector,
+        final_answer
+    )
+
+    metrics["Cache Write"] = (
+        time.perf_counter() - start
+    )
+
+    # ==================================================
+    # TOTAL TIME
+    # ==================================================
+
+    total_time = (
+        time.perf_counter()
+        - total_start
+    )
+
+    # ==================================================
+    # RESULT
+    # ==================================================
+
+    result = {
         "query": user_query,
+
         "retrieved_docs": len(docs),
-        "top_documents_before_rerank": top_before_rerank,
-        "top_documents_after_rerank": reranked_docs,
-        "top_metadatas": top_metadatas,
-        "llm_answer": llm_answer,
-        "final_answer": final_answer,
-        "human_answer": human_answer,
-        "verified_correct": is_correct
+
+        "reranked_docs": len(
+            reranked_docs
+        ),
+
+        "top_documents_before_rerank":
+            top_before_rerank,
+
+        "top_documents_after_rerank":
+            reranked_docs,
+
+        "top_metadatas":
+            top_metadatas,
+
+        "llm_answer":
+            llm_answer,
+
+        "final_answer":
+            final_answer,
+
+        "human_answer":
+            human_answer,
+
+        "verified_correct":
+            is_correct,
+
+        "cache_hit":
+            False,
+
+        "source":
+            "rag",
+
+        "llm_calls":
+            llm_calls,
+
+        "metrics":
+            metrics,
+
+        "total_time":
+            total_time
     }
+
+    # ==================================================
+    # WRITE PERFORMANCE REPORT
+    # ==================================================
+
+    PerformanceReporter.write(
+        result
+    )
+
+    return result

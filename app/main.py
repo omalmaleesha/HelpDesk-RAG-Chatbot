@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from .api import agent
-from .api import route  # import your router
+from app.api import agent
+from app.api import route  # import your router
 
 app = FastAPI()
 
