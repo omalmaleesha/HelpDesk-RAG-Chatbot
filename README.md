@@ -4,6 +4,8 @@ This is the **original / traditional RAG** project: a FastAPI help-desk chatbot 
 
 Use this repo as the **baseline**. The upgraded codebase (**RAG Up**) is a separate project. Keep the two READMEs side by side so the stacks stay easy to tell apart.
 
+> **Repository:** https://github.com/omalmaleesha/HelpDesk-RAG-Chatbot
+
 ![System Architecture](images/diagram.png)
 
 Swagger UI: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
