@@ -17,5 +17,7 @@ def verify_llm_answer(answer: str, context_docs: list[str], threshold: float = 0
     similarities = util.cos_sim(answer_emb, context_embs)
     max_sim = similarities.max().item()
     
+    print("Max similarity score:", max_sim)  # Debugging output
+    
     # If similarity is low, consider answer incorrect
     return max_sim >= threshold
